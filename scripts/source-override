@@ -1,0 +1,381 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/source-override [global options] set <namespace>/<app> [set options]
+  scripts/source-override [global options] clear <namespace>/<app>
+  scripts/source-override [global options] status <namespace>/<app>
+
+Global options:
+  --mode kube|argo       Transport mode. Default: kube.
+  --context CONTEXT      kubectl context for kube mode.
+  --argocd-namespace NS  Namespace containing argocd-server. Default: argocd.
+  --container NAME       Source Override sidecar container. Default: argocd-source-override.
+  --selector SELECTOR    argocd-server pod selector. Default: app.kubernetes.io/name=argocd-server.
+  --port PORT            Backend localhost port in the sidecar. Default: 8089.
+  --argocd-server URL    Argo CD base URL for argo mode, for example https://playground.example.com/argocd.
+                         Defaults to ARGOCD_SERVER.
+  --auth-token TOKEN     Argo CD token for argo mode. Defaults to ARGOCD_AUTH_TOKEN.
+  --requested-by VALUE   Audit identity for kube mode. Defaults to git config user.email.
+
+Set options:
+  --revision REV         Revision/version to deploy. Default: test/<app>.
+  --ttl SECONDS          TTL in seconds. Omit to use backend default.
+  --reason TEXT          Reason stored in override metadata.
+  --source-index N       Multi-source selector by source index.
+  --source-repo-url URL  Multi-source selector by source repo URL.
+
+Examples:
+  scripts/source-override set marketing/marketing --revision feat/demo --ttl 3600
+  scripts/source-override --mode argo --argocd-server https://playground.example.com/argocd set marketing/marketing --revision feat/demo
+  scripts/source-override clear marketing/marketing
+EOF
+}
+
+die() {
+  echo "source-override: $*" >&2
+  exit 1
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+infer_argocd_from_config() {
+  local config current_context context_server context_user context_suffix server_without_scheme
+  config="${ARGOCD_CONFIG:-$HOME/.argocd/config}"
+  [ -f "$config" ] || return 0
+  command -v yq >/dev/null 2>&1 || return 0
+
+  current_context="$(yq -r '.["current-context"] // ""' "$config")"
+  [ -n "$current_context" ] || return 0
+
+  context_server="$(CTX="$current_context" yq -r '.contexts[]? | select(.name == env(CTX)) | .server // ""' "$config" | head -n 1)"
+  context_user="$(CTX="$current_context" yq -r '.contexts[]? | select(.name == env(CTX)) | .user // ""' "$config" | head -n 1)"
+
+  if [ -z "$argocd_server" ] && [ -n "$context_server" ]; then
+    argocd_server="$context_server"
+    case "$argocd_server" in
+      http://*|https://*) ;;
+      *) argocd_server="https://$argocd_server" ;;
+    esac
+    server_without_scheme="${context_server#http://}"
+    server_without_scheme="${server_without_scheme#https://}"
+    if [[ "$current_context" == "$server_without_scheme/"* ]]; then
+      context_suffix="/${current_context#"$server_without_scheme/"}"
+      argocd_server="${argocd_server%/}$context_suffix"
+    fi
+  fi
+
+  if [ -z "$auth_token" ] && [ -n "$context_user" ]; then
+    auth_token="$(USER_NAME="$context_user" yq -r '.users[]? | select(.name == env(USER_NAME)) | ."auth-token" // ""' "$config" | head -n 1)"
+  fi
+}
+
+urlencode() {
+  jq -nr --arg value "$1" '$value | @uri'
+}
+
+pretty_print_response() {
+  local response status body
+  response="$1"
+  status="${response##*$'\n'}"
+  body="${response%$'\n'*}"
+  if [[ ! "$status" =~ ^[0-9][0-9][0-9]$ ]]; then
+    body="$response"
+    status=000
+  fi
+
+  if [ -n "$body" ]; then
+    if jq . >/dev/null 2>&1 <<<"$body"; then
+      jq . <<<"$body"
+    else
+      printf '%s\n' "$body"
+    fi
+  fi
+
+  if [ "$status" -ge 400 ] 2>/dev/null || [ "$status" = 000 ]; then
+    return 1
+  fi
+}
+
+mode="kube"
+context=""
+argocd_namespace="argocd"
+container="argocd-source-override"
+selector="app.kubernetes.io/name=argocd-server"
+port="8089"
+argocd_server="${ARGOCD_SERVER:-}"
+auth_token="${ARGOCD_AUTH_TOKEN:-}"
+requested_by=""
+
+args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --mode)
+      [ "$#" -ge 2 ] || die "--mode requires a value"
+      mode="$2"
+      shift 2
+      ;;
+    --context)
+      [ "$#" -ge 2 ] || die "--context requires a value"
+      context="$2"
+      shift 2
+      ;;
+    --argocd-namespace)
+      [ "$#" -ge 2 ] || die "--argocd-namespace requires a value"
+      argocd_namespace="$2"
+      shift 2
+      ;;
+    --container)
+      [ "$#" -ge 2 ] || die "--container requires a value"
+      container="$2"
+      shift 2
+      ;;
+    --selector)
+      [ "$#" -ge 2 ] || die "--selector requires a value"
+      selector="$2"
+      shift 2
+      ;;
+    --port)
+      [ "$#" -ge 2 ] || die "--port requires a value"
+      port="$2"
+      shift 2
+      ;;
+    --argocd-server)
+      [ "$#" -ge 2 ] || die "--argocd-server requires a value"
+      argocd_server="$2"
+      shift 2
+      ;;
+    --auth-token)
+      [ "$#" -ge 2 ] || die "--auth-token requires a value"
+      auth_token="$2"
+      shift 2
+      ;;
+    --requested-by)
+      [ "$#" -ge 2 ] || die "--requested-by requires a value"
+      requested_by="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      args+=("$@")
+      break
+      ;;
+    *)
+      args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+set -- "${args[@]}"
+[ "$#" -ge 2 ] || { usage >&2; exit 2; }
+
+command_name="$1"
+app_ref="$2"
+shift 2
+
+case "$mode" in
+  kube|argo) ;;
+  *) die "unsupported mode '$mode'" ;;
+esac
+
+case "$command_name" in
+  set|clear|status) ;;
+  *) die "unsupported command '$command_name'" ;;
+esac
+
+case "$app_ref" in
+  */*)
+    app_namespace="${app_ref%%/*}"
+    app_name="${app_ref#*/}"
+    ;;
+  *)
+    die "app must be in namespace/name form"
+    ;;
+esac
+[ -n "$app_namespace" ] && [ -n "$app_name" ] || die "app must be in namespace/name form"
+
+revision="test/$app_name"
+ttl=""
+reason=""
+source_index=""
+source_repo_url=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --revision)
+      [ "$#" -ge 2 ] || die "--revision requires a value"
+      revision="$2"
+      shift 2
+      ;;
+    --ttl)
+      [ "$#" -ge 2 ] || die "--ttl requires a value"
+      ttl="$2"
+      shift 2
+      ;;
+    --reason)
+      [ "$#" -ge 2 ] || die "--reason requires a value"
+      reason="$2"
+      shift 2
+      ;;
+    --source-index)
+      [ "$#" -ge 2 ] || die "--source-index requires a value"
+      source_index="$2"
+      shift 2
+      ;;
+    --source-repo-url)
+      [ "$#" -ge 2 ] || die "--source-repo-url requires a value"
+      source_repo_url="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown option for $command_name: $1"
+      ;;
+  esac
+done
+
+if [ "$command_name" != "set" ]; then
+  [ "$revision" = "test/$app_name" ] || die "--revision is only valid for set"
+  [ -z "$ttl" ] || die "--ttl is only valid for set"
+  [ -z "$reason" ] || die "--reason is only valid for set"
+  [ -z "$source_index" ] || die "--source-index is only valid for set"
+  [ -z "$source_repo_url" ] || die "--source-repo-url is only valid for set"
+fi
+
+if [ -n "$source_index" ] && [ -n "$source_repo_url" ]; then
+  die "use --source-index or --source-repo-url, not both"
+fi
+if [ -n "$ttl" ] && ! [[ "$ttl" =~ ^[0-9]+$ ]]; then
+  die "--ttl must be seconds"
+fi
+if [ -n "$source_index" ] && ! [[ "$source_index" =~ ^[0-9]+$ ]]; then
+  die "--source-index must be a non-negative integer"
+fi
+
+need jq
+
+kubectl_flags=()
+if [ -n "$context" ]; then
+  kubectl_flags+=(--context "$context")
+fi
+
+application_header="$app_namespace:$app_name"
+namespace_q="$(urlencode "$app_namespace")"
+app_q="$(urlencode "$app_name")"
+
+request_method="GET"
+request_path="/api/v1/overrides?appNamespace=$namespace_q&app=$app_q"
+request_body=""
+if [ "$command_name" = "set" ]; then
+  request_method="POST"
+  request_path="/api/v1/overrides/$app_q?appNamespace=$namespace_q"
+  request_body="$(jq -nc \
+    --arg revision "$revision" \
+    --arg ttl "$ttl" \
+    --arg reason "$reason" \
+    --arg source_index "$source_index" \
+    --arg source_repo_url "$source_repo_url" \
+    '{revision: $revision}
+     + (if $ttl == "" then {} else {ttlSeconds: ($ttl | tonumber)} end)
+     + (if $reason == "" then {} else {reason: $reason} end)
+     + (if $source_index == "" then {} else {sourceIndex: ($source_index | tonumber)} end)
+     + (if $source_repo_url == "" then {} else {sourceRepoURL: $source_repo_url} end)')"
+elif [ "$command_name" = "clear" ]; then
+  request_method="DELETE"
+  request_path="/api/v1/overrides/$app_q?appNamespace=$namespace_q"
+fi
+
+if [ "$mode" = "kube" ]; then
+  need kubectl
+  if [ -z "$requested_by" ]; then
+    requested_by="$(git config user.email || true)"
+  fi
+  [ -n "$requested_by" ] || die "could not infer requested-by from git config user.email; pass --requested-by"
+
+  project="$(kubectl get application "$app_name" -n "$app_namespace" "${kubectl_flags[@]}" -o jsonpath='{.spec.project}')"
+  [ -n "$project" ] || die "could not read spec.project from application $app_ref"
+
+  pod="$(kubectl get pods -n "$argocd_namespace" "${kubectl_flags[@]}" -l "$selector" -o json \
+    | jq -r --arg container "$container" '
+        .items[]
+        | select(.status.phase == "Running")
+        | select(any(.status.containerStatuses[]?; .name == $container and .ready == true))
+        | .metadata.name
+      ' \
+    | head -n 1)"
+  [ -n "$pod" ] || die "no running argocd-server pod with ready container '$container' found in namespace '$argocd_namespace'"
+
+  # kube mode bypasses the Argo proxy: kubectl exec runs curl inside the
+  # source-override sidecar against its localhost backend. These Argocd-* values
+  # are audit/routing headers supplied by the caller, not Argo-verified identity;
+  # the authorization gate for this mode is Kubernetes pods/exec access.
+  curl_args=(
+    -sS
+    -X "$request_method"
+    -H "Argocd-Application-Name: $application_header"
+    -H "Argocd-Project-Name: $project"
+    -H "Argocd-Username: $requested_by"
+    -w $'\n%{http_code}'
+  )
+  if [ "$request_method" = "POST" ]; then
+    curl_args+=(-H 'Content-Type: application/json' --data-binary @-)
+    response="$(printf '%s' "$request_body" | kubectl exec -i -n "$argocd_namespace" "${kubectl_flags[@]}" "$pod" -c "$container" -- curl "${curl_args[@]}" "http://127.0.0.1:$port$request_path")"
+  else
+    response="$(kubectl exec -n "$argocd_namespace" "${kubectl_flags[@]}" "$pod" -c "$container" -- curl "${curl_args[@]}" "http://127.0.0.1:$port$request_path")"
+  fi
+else
+  need curl
+  infer_argocd_from_config
+  [ -n "$argocd_server" ] || die "--argocd-server or ARGOCD_SERVER is required for argo mode"
+  [ -n "$auth_token" ] || die "--auth-token or ARGOCD_AUTH_TOKEN is required for argo mode"
+  argocd_server="${argocd_server%/}"
+  case "$argocd_server" in
+    http://*|https://*) ;;
+    *) argocd_server="https://$argocd_server" ;;
+  esac
+
+  app_response="$(curl -sS \
+    -H "Cookie: argocd.token=$auth_token" \
+    -w $'\n%{http_code}' \
+    "$argocd_server/api/v1/applications/$app_q?appNamespace=$namespace_q")"
+  app_status="${app_response##*$'\n'}"
+  app_body="${app_response%$'\n'*}"
+  [ "$app_status" -lt 400 ] 2>/dev/null || {
+    pretty_print_response "$app_response" || true
+    die "failed to read application project from Argo API"
+  }
+  project="$(jq -r '.spec.project // ""' <<<"$app_body")"
+  [ -n "$project" ] || die "could not read spec.project from Argo API response"
+
+  # argo mode uses the normal Argo extension proxy. Argo accepts the session
+  # token as an argocd.token cookie, checks extension/app access, injects the
+  # trusted user headers, and still requires app/project routing headers here.
+  curl_args=(
+    -sS
+    -X "$request_method"
+    -H "Cookie: argocd.token=$auth_token"
+    -H "Argocd-Application-Name: $application_header"
+    -H "Argocd-Project-Name: $project"
+    -w $'\n%{http_code}'
+  )
+  if [ "$request_method" = "POST" ]; then
+    curl_args+=(-H 'Content-Type: application/json' --data-binary @-)
+    response="$(printf '%s' "$request_body" | curl "${curl_args[@]}" "$argocd_server/extensions/source-override$request_path")"
+  else
+    response="$(curl "${curl_args[@]}" "$argocd_server/extensions/source-override$request_path")"
+  fi
+fi
+
+pretty_print_response "$response"

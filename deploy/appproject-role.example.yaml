@@ -1,0 +1,19 @@
+# AppProject role example for the same group that can invoke Source Override.
+#
+# Keep the `extensions, invoke` grant in argocd-rbac-cm (see
+# argocd-rbac.example.yaml). Use AppProject roles for the normal application
+# permissions the group already has.
+
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: example-project
+  namespace: argocd
+spec:
+  roles:
+    - name: app-admin
+      description: Can manage apps in this project.
+      policies:
+        - p, proj:example-project:app-admin, applications, *, example-project/example-namespace/*, allow
+      groups:
+        - example-org:app-admins

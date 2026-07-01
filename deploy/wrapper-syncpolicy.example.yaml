@@ -1,0 +1,35 @@
+# Per-wrapper requirement (one-time, one syncOption block per app-of-apps).
+#
+# The global ignoreDifferences rule (argocd-values.example.yaml) only changes the
+# OutOfSync DISPLAY unless the managing app also RESPECTS it during sync. So each
+# wrapper app-of-apps that manages overridable child Applications needs:
+#
+#   - RespectIgnoreDifferences=true  -> sync won't revert the ignored (owned) field
+#   - ServerSideApply=true           -> field ownership is tracked the way
+#                                       managedFieldsManagers keys on it
+#                                       and wrapper syncs can reclaim fields from
+#                                       the restore handoff manager after clear
+#
+# Child/leaf app definitions need NO changes — only the wrapper. (There is no
+# global/cluster-wide setting for RespectIgnoreDifferences; it is per-Application.)
+#
+# Known limitation: `spec.sources` is an atomic list, so
+# the argocd-source-override manager owns the WHOLE sources list. If the child's base
+# (Git) source shape changes while an override is active, the list is re-applied
+# and the override resets to Git — safely and visibly; the backend surfaces this
+# via OverrideStatus.warning and can re-assert.
+
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: example-app-of-apps
+  namespace: argocd
+spec:
+  # ... project, sources, destination unchanged ...
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: true
+    syncOptions:
+      - RespectIgnoreDifferences=true
+      - ServerSideApply=true

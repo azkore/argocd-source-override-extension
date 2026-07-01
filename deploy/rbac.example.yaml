@@ -1,0 +1,46 @@
+# RBAC for the Source Override backend's Kubernetes access.
+#
+# The backend runs as a sidecar in the argocd-server pod and reaches the
+# Kubernetes API with the POD ServiceAccount (`argocd-server`). It server-side-
+# applies Application objects with field manager `argocd-source-override`.
+#
+# It needs, on applications.argoproj.io:
+#   * get/list  — fetch the Application to validate the proxy headers (ns:name,
+#                 project) before acting, and list expired override candidates.
+#   * patch     — server-side apply to set spec.sources[].targetRevision and the
+#                 argocd-source-override/* annotations, and to release ownership
+#                 on clear.
+#
+# PoC default (below): grant these additively to the `argocd-server` SA. The SA
+# usually already has get/list/watch on applications cluster-wide; the additive
+# grant makes the `patch` verb explicit and is harmless if redundant. This example
+# is cluster-scoped because Application resources may live outside the `argocd`
+# namespace when apps-in-any-namespace is enabled. If every overridable app
+# lives only in `argocd`, narrow this to a Role + RoleBinding in that namespace.
+#
+# Preferred long-term: a DEDICATED sidecar SA with a projected token, used only if
+# the Argo Helm chart can wire a distinct ServiceAccount token into the
+# extraContainer cleanly. A sidecar shares its pod SA by default, so for the PoC
+# the pod-SA grant below is the simpler, working path.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: argocd-source-override
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications"]
+    verbs: ["get", "list", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: argocd-source-override
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-source-override
+subjects:
+  - kind: ServiceAccount
+    name: argocd-server   # the sidecar's pod SA (PoC default)
+    namespace: argocd

@@ -1,0 +1,74 @@
+# Example Argo CD Helm values for installing the Source Override extension.
+# These are generic examples based on a live PoC shape. Adapt image, namespaces,
+# and chart structure to your Argo CD install.
+#
+# If other proxy extensions are installed, keep a distinct extension id, proxy
+# path, and backend port.
+#
+# Three things must be true for an override to persist:
+#   1. The proxy extension is enabled and the sidecar is registered (below).
+#   2. The GLOBAL ignoreDifferences rule below makes Argo ignore Application
+#      fields owned by the `argocd-source-override` SSA field manager — and ONLY those.
+#   3. Each wrapper app-of-apps has RespectIgnoreDifferences=true and
+#      ServerSideApply=true in syncOptions (see wrapper-syncpolicy.example.yaml).
+
+configs:
+  params:
+    # Required for any proxy extension backend.
+    server.enable.proxy.extension: "true"
+
+  cm:
+    # Register the sidecar backend behind the Argo proxy at
+    # /extensions/source-override. Localhost-only inside the argocd-server pod.
+    extension.config.source-override: |
+      services:
+      - url: http://127.0.0.1:8089
+
+    # CORE MECHANISM. Ignore Application fields owned by the argocd-source-override
+    # field manager, cluster-wide. Because it keys on OWNERSHIP (managedFields),
+    # it suppresses drift correction ONLY on apps this extension actually patched
+    # — every other app, and every other field, is still reconciled normally.
+    # In the validated PoC, non-source drift on an overridden app was still
+    # corrected, and non-overridden apps were unaffected.
+    resource.customizations.ignoreDifferences.argoproj.io_Application: |
+      managedFieldsManagers:
+      - argocd-source-override
+
+server:
+  extraContainers:
+    - name: argocd-source-override
+      # Built from this repo; the image bundles the UI extension and its
+      # entrypoint copies it into /tmp/extensions/source-override before start.
+      image: ghcr.io/example-org/argocd-source-override:<tag>
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+        readOnlyRootFilesystem: true
+        seccompProfile:
+          type: RuntimeDefault
+      env:
+        - name: HOST
+          value: "127.0.0.1"
+        - name: PORT
+          value: "8089"
+        - name: EXPIRY_REAPER_ENABLED
+          value: "true"
+        - name: EXPIRY_REAPER_INTERVAL_SECONDS
+          value: "60"
+        - name: DEFAULT_TTL_SECONDS
+          value: "3600"
+        - name: TTL_OPTIONS_SECONDS
+          value: "300,900,1800,3600,14400,21600,28800,86400"
+        # The field managers and annotation prefix are fixed by the extension:
+        # `argocd-source-override`, `argocd-source-override-restore`, and
+        # `argocd-source-override/*`. See rbac.example.yaml.
+      volumeMounts:
+        # Reuse the chart's existing tmp volume so the sidecar can write
+        # /tmp/extensions/source-override for argocd-server to load.
+        - name: tmp
+          mountPath: /tmp

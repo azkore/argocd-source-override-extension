@@ -1,0 +1,388 @@
+from datetime import timedelta
+
+from conftest import make_application
+
+from source_override_extension.models import utc_now
+from source_override_extension.service import EXPIRES_AT_ANNOTATION, REVISION_ANNOTATION, SourceOverrideService
+
+
+async def test_config_exposes_backend_capabilities(client):
+    resp = await client.get("/api/v1/config")
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "default_ttl_seconds": 3600,
+        "max_ttl_seconds": 86400,
+        "ttl_options": [
+            {"label": "5 minutes", "seconds": 300},
+            {"label": "15 minutes", "seconds": 900},
+            {"label": "30 minutes", "seconds": 1800},
+            {"label": "1 hour", "seconds": 3600},
+            {"label": "4 hours", "seconds": 14400},
+            {"label": "6 hours", "seconds": 21600},
+            {"label": "8 hours", "seconds": 28800},
+            {"label": "1 day", "seconds": 86400},
+        ],
+    }
+
+
+async def test_set_override_applies_sources_with_source_override_manager(client, proxy_headers):
+    resp = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/test-source-override", "reason": "testing PR 123"},
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["active"] is True
+    assert body["in_effect"] is True
+    assert body["requested_revision"] == "feat/test-source-override"
+    assert body["live_revisions"] == ["feat/test-source-override"]
+
+    fake = client.fake_kubernetes
+    assert len(fake.applied) == 1
+    manifest, manager, force = fake.applied[0]
+    assert manager == "argocd-source-override"
+    assert force is True
+    assert manifest["spec"]["sources"][0]["targetRevision"] == "feat/test-source-override"
+    annotations = manifest["metadata"]["annotations"]
+    assert annotations["argocd-source-override/revision"] == "feat/test-source-override"
+    assert annotations["argocd-source-override/requested-by"] == "alice@example.com"
+    assert annotations["argocd-source-override/reason"] == "testing PR 123"
+
+
+async def test_status_reports_reset_when_annotation_and_live_revision_disagree(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["metadata"]["annotations"] = {
+        "argocd-source-override/revision": "feat/test-source-override",
+        "argocd-source-override/requested-by": "alice@example.com",
+    }
+    fake.app["spec"]["sources"][0]["targetRevision"] = "main"
+
+    resp = await client.get(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["active"] is True
+    assert body["in_effect"] is False
+    assert body["warning"] == "override metadata is present but live targetRevision does not match"
+
+
+async def test_status_marks_expired_override_as_not_in_effect(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["metadata"]["annotations"] = {
+        "argocd-source-override/revision": "feat/test-source-override",
+        "argocd-source-override/expires-at": (utc_now() - timedelta(minutes=1)).isoformat(),
+    }
+    fake.app["spec"]["sources"][0]["targetRevision"] = "feat/test-source-override"
+
+    resp = await client.get(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["active"] is True
+    assert body["in_effect"] is False
+    assert body["warning"] == "override has expired and is waiting to be cleared"
+
+
+async def test_status_query_route_matches_ui_contract(client, proxy_headers):
+    resp = await client.get(
+        "/api/v1/overrides",
+        params={"appNamespace": "demo", "app": "demo-app"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["app_namespace"] == "demo"
+    assert body["app_name"] == "demo-app"
+    assert body["active"] is False
+
+
+async def test_set_override_accepts_ui_camel_case_request_fields(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["spec"]["sources"] = [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "main"},
+        {"repoURL": "https://example.com/two.git", "targetRevision": "main"},
+    ]
+
+    resp = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={
+            "revision": "feat/test-source-override",
+            "sourceRepoURL": "https://example.com/two.git",
+            "ttlSeconds": 3600,
+        },
+    )
+
+    assert resp.status_code == 200
+    applied = client.fake_kubernetes.applied[0][0]
+    assert applied["spec"]["sources"][1]["targetRevision"] == "feat/test-source-override"
+
+
+async def test_multi_source_requires_source_selector(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["spec"]["sources"] = [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "main"},
+        {"repoURL": "https://example.com/two.git", "targetRevision": "main"},
+    ]
+
+    resp = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/test-source-override"},
+    )
+
+    assert resp.status_code == 400
+    assert "source_index or source_repo_url" in resp.text
+
+
+async def test_source_repo_selector_updates_matching_source(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["spec"]["sources"] = [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "main"},
+        {"repoURL": "https://example.com/two.git", "targetRevision": "main"},
+    ]
+
+    resp = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={
+            "revision": "feat/test-source-override",
+            "source_repo_url": "https://example.com/two.git",
+        },
+    )
+
+    assert resp.status_code == 200
+    applied = client.fake_kubernetes.applied[0][0]
+    assert applied["spec"]["sources"] == [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "main"},
+        {"repoURL": "https://example.com/two.git", "targetRevision": "feat/test-source-override"},
+    ]
+
+
+async def test_clear_override_restores_original_sources_and_releases_manager(client, proxy_headers):
+    await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/test-source-override"},
+    )
+
+    resp = await client.delete(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 200
+    fake = client.fake_kubernetes
+    assert len(fake.applied) == 3
+    set_manifest, set_manager, _ = fake.applied[0]
+    restore_manifest, restore_manager, _ = fake.applied[1]
+    release_manifest, release_manager, _ = fake.applied[2]
+    assert set_manager == "argocd-source-override"
+    assert restore_manager == "argocd-source-override-restore"
+    assert release_manager == "argocd-source-override"
+    assert set_manifest["metadata"]["annotations"]["argocd-source-override/original-sources"]
+    assert restore_manifest["spec"]["sources"][0]["targetRevision"] == "main"
+    assert release_manifest == {
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": {"namespace": "demo", "name": "demo-app"},
+    }
+    assert fake.app["spec"]["sources"][0]["targetRevision"] == "main"
+    assert "argocd-source-override/revision" not in fake.app["metadata"]["annotations"]
+
+
+async def test_clear_override_requires_original_source_metadata(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["metadata"]["annotations"] = {
+        "argocd-source-override/revision": "feat/test-source-override"
+    }
+
+    resp = await client.delete(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 409
+    assert "original source metadata is missing" in resp.text
+
+
+async def test_clear_override_is_idempotent_when_no_override_is_present(client, proxy_headers):
+    resp = await client.delete(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["active"] is False
+    release_manifest, release_manager, force = client.fake_kubernetes.applied[0]
+    assert release_manager == "argocd-source-override"
+    assert force is True
+    assert release_manifest == {
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": {"namespace": "demo", "name": "demo-app"},
+    }
+
+
+async def test_reaper_clears_expired_overrides(client, proxy_headers):
+    await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/test-source-override", "ttlSeconds": 3600},
+    )
+    client.fake_kubernetes.app["metadata"]["annotations"][
+        "argocd-source-override/expires-at"
+    ] = (utc_now() - timedelta(minutes=1)).isoformat()
+
+    cleared = await SourceOverrideService(client.settings, client.fake_kubernetes).clear_expired_overrides()
+
+    assert cleared == 1
+    assert client.fake_kubernetes.app["spec"]["sources"][0]["targetRevision"] == "main"
+    assert "argocd-source-override/revision" not in client.fake_kubernetes.app["metadata"]["annotations"]
+
+
+async def test_reaper_leaves_unexpired_overrides(client, proxy_headers):
+    await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/test-source-override", "ttlSeconds": 3600},
+    )
+    client.fake_kubernetes.applied.clear()
+
+    cleared = await SourceOverrideService(client.settings, client.fake_kubernetes).clear_expired_overrides()
+
+    assert cleared == 0
+    assert client.fake_kubernetes.applied == []
+    assert client.fake_kubernetes.app["spec"]["sources"][0]["targetRevision"] == "feat/test-source-override"
+
+
+async def test_reaper_skips_replaced_override(client, proxy_headers):
+    expired_expires_at = (utc_now() - timedelta(minutes=1)).isoformat()
+    app_from_list = make_application(
+        annotations={
+            "argocd-source-override/revision": "old-branch",
+            "argocd-source-override/expires-at": expired_expires_at,
+            "argocd-source-override/original-sources": '[{"repoURL":"https://example.com/app.git","targetRevision":"main"}]',
+        }
+    )
+    current_app = make_application(
+        annotations={
+            "argocd-source-override/revision": "new-branch",
+            "argocd-source-override/expires-at": (utc_now() + timedelta(hours=1)).isoformat(),
+            "argocd-source-override/original-sources": '[{"repoURL":"https://example.com/app.git","targetRevision":"main"}]',
+        }
+    )
+    client.fake_kubernetes.apps = [app_from_list]
+
+    async def get_current(namespace, name):
+        return current_app
+
+    client.fake_kubernetes.get_application = get_current
+
+    cleared = await SourceOverrideService(client.settings, client.fake_kubernetes).clear_expired_overrides()
+
+    assert cleared == 0
+    assert client.fake_kubernetes.applied == []
+
+
+async def test_reaper_continues_after_candidate_error(client, proxy_headers):
+    expired_expires_at = (utc_now() - timedelta(minutes=1)).isoformat()
+    failing_app = make_application(
+        name="deleted-app",
+        annotations={
+            "argocd-source-override/revision": "old-branch",
+            "argocd-source-override/expires-at": expired_expires_at,
+            "argocd-source-override/original-sources": '[{"repoURL":"https://example.com/app.git","targetRevision":"main"}]',
+        },
+    )
+    expired_app = make_application(
+        name="expired-app",
+        annotations={
+            "argocd-source-override/revision": "old-branch",
+            "argocd-source-override/expires-at": expired_expires_at,
+            "argocd-source-override/original-sources": '[{"repoURL":"https://example.com/app.git","targetRevision":"main"}]',
+        },
+    )
+    expired_app["spec"]["sources"][0]["targetRevision"] = "old-branch"
+    client.fake_kubernetes.apps = [failing_app, expired_app]
+
+    async def get_with_deleted(namespace, name):
+        if name == "deleted-app":
+            raise RuntimeError("not found")
+        client.fake_kubernetes.app = expired_app
+        return expired_app
+
+    client.fake_kubernetes.get_application = get_with_deleted
+
+    cleared = await SourceOverrideService(client.settings, client.fake_kubernetes).clear_expired_overrides()
+
+    assert cleared == 1
+    assert expired_app["spec"]["sources"][0]["targetRevision"] == "main"
+
+
+async def test_naive_expires_at_does_not_break_status(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["metadata"]["annotations"] = {
+        "argocd-source-override/revision": "feat/test-source-override",
+        "argocd-source-override/expires-at": "2000-01-01T00:00:00",
+    }
+    fake.app["spec"]["sources"][0]["targetRevision"] = "feat/test-source-override"
+
+    resp = await client.get(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["warning"] == "override has expired and is waiting to be cleared"
+
+
+async def test_rejects_spoofed_application_context(client, proxy_headers):
+    headers = dict(proxy_headers)
+    headers["Argocd-Application-Name"] = "demo:other"
+
+    resp = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=headers,
+        json={"revision": "feat/test-source-override"},
+    )
+
+    assert resp.status_code == 403
+
+
+async def test_rejects_spoofed_project_context(client, proxy_headers):
+    headers = dict(proxy_headers)
+    headers["Argocd-Project-Name"] = "other-project"
+
+    resp = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=headers,
+        json={"revision": "feat/test-source-override"},
+    )
+
+    assert resp.status_code == 403

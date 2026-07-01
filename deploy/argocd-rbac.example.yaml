@@ -1,0 +1,20 @@
+# Argo CD RBAC example for invoking Source Override.
+#
+# Proxy extensions are authorized by extension name, not by project/app object.
+# This policy lets members of `example-org:app-admins` invoke the `source-override`
+# extension. Argo CD also requires the user to have `applications, get` on the
+# Application named by the proxy request before forwarding it.
+#
+# Important: this does not make Argo check `applications, update` for the app.
+# Grant this role only to groups that already have update/manage permissions for
+# the Applications where Source Override should be usable.
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-rbac-cm
+  namespace: argocd
+data:
+  policy.source-override.csv: |
+    p, role:source-override-invoker, extensions, invoke, source-override, allow
+    g, example-org:app-admins, role:source-override-invoker

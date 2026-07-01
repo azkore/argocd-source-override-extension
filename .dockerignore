@@ -1,0 +1,5 @@
+.git
+server/.venv
+server/.pytest_cache
+**/__pycache__
+ui-extension/dist
