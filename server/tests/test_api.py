@@ -306,6 +306,61 @@ async def test_replace_override_rejects_stale_original_source_snapshot(client, p
     assert "live source shape differs" in second.text
 
 
+async def test_replace_override_rejects_non_overridden_source_revision_drift(
+    client, proxy_headers
+):
+    fake = client.fake_kubernetes
+    fake.app["spec"]["sources"] = [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "main"},
+        {"repoURL": "https://example.com/two.git", "targetRevision": "main"},
+    ]
+    first = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/one", "sourceIndex": 0},
+    )
+    assert first.status_code == 200
+    fake.app["spec"]["sources"] = [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "feat/one"},
+        {"repoURL": "https://example.com/two.git", "targetRevision": "release/new"},
+    ]
+
+    second = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/two", "sourceIndex": 0},
+    )
+
+    assert second.status_code == 409
+    assert "live source shape differs" in second.text
+
+
+async def test_replace_override_rejects_missing_source_index_on_multi_source_snapshot(
+    client, proxy_headers
+):
+    fake = client.fake_kubernetes
+    fake.app["spec"]["sources"] = [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "feat/one"},
+        {"repoURL": "https://example.com/two.git", "targetRevision": "main"},
+    ]
+    fake.app["metadata"]["annotations"] = {
+        "argocd-source-override/revision": "feat/one",
+        "argocd-source-override/original-sources": '[{"repoURL":"https://example.com/one.git","targetRevision":"main"},{"repoURL":"https://example.com/two.git","targetRevision":"main"}]',
+    }
+
+    resp = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/replace", "sourceIndex": 0},
+    )
+
+    assert resp.status_code == 409
+    assert "source index metadata is missing" in resp.text
+
+
 async def test_replace_override_rejects_wrong_type_original_source_snapshot(client, proxy_headers):
     fake = client.fake_kubernetes
     fake.app["metadata"]["annotations"] = {
@@ -415,6 +470,7 @@ async def test_clear_override_detects_concurrent_replacement_before_annotation_r
     )
 
     assert resp.status_code == 409
+    assert "override changed concurrently, retry" in resp.text
     assert fake.app["metadata"]["annotations"]["argocd-source-override/revision"] == "feat/new"
 
 

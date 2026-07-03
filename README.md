@@ -41,6 +41,11 @@ The SSA field manager names are intentionally fixed to `argocd-source-override` 
 model; changing them after deployment can make active overrides invisible or
 leave ownership behind.
 
+Upgrade note: multi-source overrides created before the `source-index` annotation
+existed are treated as not in effect until they are cleared and set again. This
+avoids falsely reporting an override as active because the requested revision
+happens to appear on a different source.
+
 The backend returns an `OverrideStatus` (`active`, `in_effect`,
 `requested_revision`, `live_revisions`, `warning`, plus metadata). The UI renders
 `warning` verbatim and colours state off `active`/`in_effect`; it never recomputes

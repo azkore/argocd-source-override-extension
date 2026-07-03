@@ -5,6 +5,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import httpx
 from fastapi import HTTPException, status
 
 from .auth import ProxyContext
@@ -221,11 +222,19 @@ class SourceOverrideService:
                 patch.append({"op": "remove", "path": self._annotation_json_path(key)})
         if not patch:
             return
-        await self.kubernetes.json_patch_application(
-            namespace,
-            name,
-            patch,
-        )
+        try:
+            await self.kubernetes.json_patch_application(
+                namespace,
+                name,
+                patch,
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (409, 422):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "override changed concurrently, retry",
+                ) from exc
+            raise
 
     def _annotation_json_path(self, name: str) -> str:
         return "/metadata/annotations/" + self._json_pointer_escape(self._annotation(name))
@@ -366,9 +375,13 @@ class SourceOverrideService:
     def _base_source_spec_for_apply(self, app: dict[str, Any]) -> dict[str, Any]:
         original_spec = self._original_source_spec(app)
         if original_spec is not None:
+            annotations = self._override_annotations(app)
+            compare_index = self._revision_compare_index(original_spec, annotations)
             current_spec = self._current_source_spec(app)
-            if self._source_shape_without_revisions(current_spec) != self._source_shape_without_revisions(
-                original_spec
+            if self._source_shape_for_replacement_compare(
+                current_spec, compare_index
+            ) != self._source_shape_for_replacement_compare(
+                original_spec, compare_index
             ):
                 raise HTTPException(
                     status.HTTP_409_CONFLICT,
@@ -416,17 +429,43 @@ class SourceOverrideService:
             return {"source": spec.get("source") or {}}
         return {}
 
+    def _revision_compare_index(self, spec: dict[str, Any], annotations: dict[str, str]) -> int:
+        if "source" in spec:
+            return 0
+        if "sources" not in spec:
+            raise HTTPException(status.HTTP_409_CONFLICT, "override source metadata is malformed")
+        raw_index = annotations.get(SOURCE_INDEX_ANNOTATION)
+        if raw_index is None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "override cannot be replaced because source index metadata is missing; clear and set again",
+            )
+        try:
+            index = int(raw_index)
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, "source index metadata is malformed") from exc
+        if index < 0 or index >= len(spec.get("sources") or []):
+            raise HTTPException(status.HTTP_409_CONFLICT, "source index metadata is out of range")
+        return index
+
     @staticmethod
-    def _source_shape_without_revisions(spec: dict[str, Any]) -> dict[str, Any]:
-        def strip_revision(source: Any) -> Any:
+    def _source_shape_for_replacement_compare(spec: dict[str, Any], revision_index: int) -> dict[str, Any]:
+        def strip_revision(source: Any, should_strip: bool) -> Any:
             if not isinstance(source, dict):
                 return source
+            if not should_strip:
+                return dict(source)
             return {key: value for key, value in source.items() if key != "targetRevision"}
 
         if "sources" in spec:
-            return {"sources": [strip_revision(source) for source in spec.get("sources") or []]}
+            return {
+                "sources": [
+                    strip_revision(source, index == revision_index)
+                    for index, source in enumerate(spec.get("sources") or [])
+                ]
+            }
         if "source" in spec:
-            return {"source": strip_revision(spec.get("source") or {})}
+            return {"source": strip_revision(spec.get("source") or {}, revision_index == 0)}
         return {}
 
     @staticmethod
