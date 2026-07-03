@@ -1,5 +1,6 @@
 .git
 server/.venv
 server/.pytest_cache
+server/src/*.egg-info
 **/__pycache__
 ui-extension/dist
