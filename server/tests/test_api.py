@@ -53,6 +53,78 @@ async def test_set_override_applies_sources_with_source_override_manager(client,
     assert annotations["argocd-source-override/revision"] == "feat/test-source-override"
     assert annotations["argocd-source-override/requested-by"] == "alice@example.com"
     assert annotations["argocd-source-override/reason"] == "testing PR 123"
+    assert annotations["argocd-source-override/source-index"] == "0"
+
+
+async def test_set_override_supports_single_source_applications(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["spec"].pop("sources")
+    fake.app["spec"]["source"] = {
+        "repoURL": "https://github.com/example-org/demo-app.git",
+        "targetRevision": "main",
+        "path": "apps/demo-app/env",
+    }
+
+    resp = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/single-source"},
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["in_effect"] is True
+    assert body["live_revisions"] == ["feat/single-source"]
+    applied = fake.applied[0][0]
+    assert applied["spec"]["source"]["targetRevision"] == "feat/single-source"
+    assert applied["metadata"]["annotations"]["argocd-source-override/original-source"]
+    assert applied["metadata"]["annotations"]["argocd-source-override/source-index"] == "0"
+
+
+async def test_status_checks_only_recorded_source_index(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["spec"]["sources"] = [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "main"},
+        {"repoURL": "https://example.com/two.git", "targetRevision": "feat/test-source-override"},
+    ]
+    fake.app["metadata"]["annotations"] = {
+        "argocd-source-override/revision": "feat/test-source-override",
+        "argocd-source-override/source-index": "0",
+    }
+
+    resp = await client.get(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["in_effect"] is False
+    assert body["warning"] == "override metadata is present but live targetRevision does not match"
+
+
+async def test_status_without_source_index_is_not_in_effect_for_multi_source_apps(
+    client, proxy_headers
+):
+    fake = client.fake_kubernetes
+    fake.app["spec"]["sources"] = [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "main"},
+        {"repoURL": "https://example.com/two.git", "targetRevision": "feat/test-source-override"},
+    ]
+    fake.app["metadata"]["annotations"] = {
+        "argocd-source-override/revision": "feat/test-source-override",
+    }
+
+    resp = await client.get(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["in_effect"] is False
 
 
 async def test_status_reports_reset_when_annotation_and_live_revision_disagree(client, proxy_headers):
@@ -284,6 +356,33 @@ async def test_clear_override_restores_original_sources_and_releases_manager(cli
     }
     assert fake.app["spec"]["sources"][0]["targetRevision"] == "main"
     assert "argocd-source-override/revision" not in fake.app["metadata"]["annotations"]
+
+
+async def test_clear_override_restores_single_source_applications(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["spec"].pop("sources")
+    fake.app["spec"]["source"] = {
+        "repoURL": "https://github.com/example-org/demo-app.git",
+        "targetRevision": "main",
+        "path": "apps/demo-app/env",
+    }
+    await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/single-source"},
+    )
+
+    resp = await client.delete(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 200
+    restore_manifest = fake.applied[1][0]
+    assert restore_manifest["spec"]["source"]["targetRevision"] == "main"
+    assert "argocd-source-override/source-index" not in fake.app["metadata"]["annotations"]
 
 
 async def test_clear_override_detects_concurrent_replacement_before_annotation_removal(

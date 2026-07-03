@@ -15,8 +15,9 @@
 # usually already has get/list/watch on applications cluster-wide; the additive
 # grant makes the `patch` verb explicit and is harmless if redundant. This example
 # is cluster-scoped because Application resources may live outside the `argocd`
-# namespace when apps-in-any-namespace is enabled. If every overridable app
-# lives only in `argocd`, narrow this to a Role + RoleBinding in that namespace.
+# namespace when apps-in-any-namespace is enabled, and the expiry reaper lists
+# applications cluster-wide. Narrowing this to namespaced Roles requires changing
+# the backend to list only configured namespaces.
 #
 # Preferred long-term: a DEDICATED sidecar SA with a projected token, used only if
 # the Argo Helm chart can wire a distinct ServiceAccount token into the

@@ -18,6 +18,7 @@ REQUESTED_BY_ANNOTATION = "requested-by"
 REQUESTED_AT_ANNOTATION = "requested-at"
 EXPIRES_AT_ANNOTATION = "expires-at"
 REASON_ANNOTATION = "reason"
+SOURCE_INDEX_ANNOTATION = "source-index"
 ORIGINAL_SOURCE_ANNOTATION = "original-source"
 ORIGINAL_SOURCES_ANNOTATION = "original-sources"
 ANNOTATION_PREFIX = "argocd-source-override"
@@ -83,12 +84,27 @@ class SourceOverrideService:
             field_manager=FIELD_MANAGER,
             force=True,
         )
+        log.info(
+            "set source override for %s/%s revision=%s ttl=%s requested_by=%s",
+            namespace,
+            name,
+            request.revision,
+            ttl,
+            ctx.username or "unknown",
+        )
         return self._status_from_app(updated)
 
     async def clear_override(self, namespace: str, name: str, ctx: ProxyContext) -> OverrideStatus:
         app = await self.kubernetes.get_application(namespace, name)
         self._validate_proxy_context(app, ctx)
-        return await self._clear_app(app)
+        result = await self._clear_app(app)
+        log.info(
+            "cleared source override for %s/%s requested_by=%s",
+            namespace,
+            name,
+            ctx.username or "unknown",
+        )
+        return result
 
     async def _clear_app(self, app: dict[str, Any]) -> OverrideStatus:
         metadata = app.get("metadata") or {}
@@ -197,6 +213,7 @@ class SourceOverrideService:
             REQUESTED_AT_ANNOTATION,
             EXPIRES_AT_ANNOTATION,
             REASON_ANNOTATION,
+            SOURCE_INDEX_ANNOTATION,
             ORIGINAL_SOURCE_ANNOTATION,
             ORIGINAL_SOURCES_ANNOTATION,
         ):
@@ -324,6 +341,7 @@ class SourceOverrideService:
             # wrapper later reapplies the list shape, the override can be reset
             # and status will report that the requested revision is not live.
             sources[target]["targetRevision"] = revision
+            annotations[self._annotation(SOURCE_INDEX_ANNOTATION)] = str(target)
             new_spec = {"sources": sources}
         elif "source" in spec:
             if source_index is not None or source_repo_url is not None:
@@ -333,6 +351,7 @@ class SourceOverrideService:
                 )
             source = dict(spec.get("source") or {})
             source["targetRevision"] = revision
+            annotations[self._annotation(SOURCE_INDEX_ANNOTATION)] = "0"
             new_spec = {"source": source}
         else:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "application has no source or sources")
@@ -442,7 +461,8 @@ class SourceOverrideService:
         requested_revision = annotations.get(REVISION_ANNOTATION)
         live_revisions = self._live_revisions(app)
         active = requested_revision is not None
-        in_effect = bool(active and requested_revision in live_revisions)
+        live_revision = self._live_revision_for_override(app, annotations)
+        in_effect = bool(active and requested_revision == live_revision)
         warning = None
         expires_at = annotations.get(EXPIRES_AT_ANNOTATION)
         if active and expires_at and self._is_expired(expires_at):
@@ -488,3 +508,20 @@ class SourceOverrideService:
         if "source" in spec:
             return [(spec.get("source") or {}).get("targetRevision", "HEAD")]
         return []
+
+    def _live_revision_for_override(self, app: dict[str, Any], annotations: dict[str, str]) -> str | None:
+        source_index = annotations.get(SOURCE_INDEX_ANNOTATION)
+        if source_index is None:
+            requested_revision = annotations.get(REVISION_ANNOTATION)
+            live_revisions = self._live_revisions(app)
+            if len(live_revisions) == 1 and requested_revision == live_revisions[0]:
+                return requested_revision
+            return None
+        try:
+            index = int(source_index)
+        except ValueError:
+            return None
+        live_revisions = self._live_revisions(app)
+        if 0 <= index < len(live_revisions):
+            return live_revisions[index]
+        return None

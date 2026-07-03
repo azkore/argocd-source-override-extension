@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     kubernetes_api_url: str | None = Field(
         default=None,
         alias="KUBERNETES_API_URL",
-        description="Kubernetes API URL. Defaults to in-cluster service env vars.",
+        description="Kubernetes API URL. Defaults to the in-cluster Kubernetes service DNS name.",
     )
     kubernetes_token_path: str = Field(
         default="/var/run/secrets/kubernetes.io/serviceaccount/token",

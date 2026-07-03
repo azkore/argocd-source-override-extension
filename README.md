@@ -24,8 +24,8 @@ chart sources use a chart version.
    the backend sidecar.
 3. The backend validates the proxy headers against the live Application, then
    **server-side-applies `spec.sources[].targetRevision`** (plus
-    `argocd-source-override/*` annotations: `revision`, `requested-by`,
-    `requested-at`, `expires-at`, `reason`, and original source snapshot) using the SSA field manager
+    `argocd-source-override/*` annotations: `revision`, `source-index`,
+    `requested-by`, `requested-at`, `expires-at`, `reason`, and original source snapshot) using the SSA field manager
     **`argocd-source-override`**.
 4. A cluster-wide `ignoreDifferences` rule keyed on
    `managedFieldsManagers: [argocd-source-override]` makes Argo ignore exactly the field
@@ -59,6 +59,12 @@ Argo would keep ignoring that field on the app. The backend restores the saved
 original source with a temporary `argocd-source-override-restore` field manager, removes
 override annotations, and then applies an empty object as `argocd-source-override` so
 that manager owns no fields.
+
+Clear uses JSON Patch tests on the observed `revision` and `expires-at` values
+before deleting annotations, so a concurrent replacement is not silently removed
+between restore and annotation cleanup. A narrower race remains if a replacement
+lands after annotation cleanup but before the final ownership-release apply; that
+would require a larger operation-record design to close completely.
 
 ## UI extension
 
@@ -112,7 +118,8 @@ your cluster:
 - [`deploy/rbac.example.yaml`](deploy/rbac.example.yaml) — backend Kubernetes RBAC
   (get/list/patch on applications) granted additively to the `argocd-server` pod
   ServiceAccount, which the sidecar uses. The example is cluster-scoped because
-  Application resources may live outside the `argocd` namespace.
+  Application resources may live outside the `argocd` namespace and the expiry
+  reaper lists Applications cluster-wide.
 
 ### Authorization model
 
