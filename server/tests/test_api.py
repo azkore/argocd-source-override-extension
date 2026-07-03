@@ -207,6 +207,51 @@ async def test_replace_override_uses_original_sources_as_base(client, proxy_head
     ]
 
 
+async def test_replace_override_rejects_stale_original_source_snapshot(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["spec"]["sources"] = [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "main", "path": "old"},
+    ]
+    first = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/one"},
+    )
+    assert first.status_code == 200
+    fake.app["spec"]["sources"] = [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "main", "path": "new"},
+    ]
+
+    second = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/two"},
+    )
+
+    assert second.status_code == 409
+    assert "live source shape differs" in second.text
+
+
+async def test_replace_override_rejects_wrong_type_original_source_snapshot(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["metadata"]["annotations"] = {
+        "argocd-source-override/revision": "feat/test-source-override",
+        "argocd-source-override/original-sources": '{"not":"a list"}',
+    }
+
+    resp = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/replace"},
+    )
+
+    assert resp.status_code == 409
+    assert "original sources metadata is malformed" in resp.text
+
+
 async def test_clear_override_restores_original_sources_and_releases_manager(client, proxy_headers):
     await client.post(
         "/api/v1/overrides/demo-app",
@@ -288,6 +333,26 @@ async def test_clear_override_salvages_malformed_original_source_metadata(client
     assert fake.applied[0][1] == "argocd-source-override-restore"
     assert fake.applied[1][1] == "argocd-source-override"
     assert "argocd-source-override/revision" not in fake.app["metadata"]["annotations"]
+
+
+async def test_clear_override_salvages_wrong_type_original_source_metadata(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["metadata"]["annotations"] = {
+        "argocd-source-override/revision": "feat/test-source-override",
+        "argocd-source-override/original-sources": '{"not":"a list"}',
+    }
+    fake.app["spec"]["sources"][0]["targetRevision"] = "feat/test-source-override"
+
+    resp = await client.delete(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["active"] is False
+    assert fake.applied[0][1] == "argocd-source-override-restore"
+    assert fake.applied[1][1] == "argocd-source-override"
 
 
 async def test_clear_override_is_idempotent_when_no_override_is_present(client, proxy_headers):

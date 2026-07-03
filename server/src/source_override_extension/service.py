@@ -252,23 +252,12 @@ class SourceOverrideService:
 
     def _build_restore_manifest(self, app: dict[str, Any]) -> dict[str, Any]:
         metadata = app.get("metadata") or {}
-        original = self._override_annotations(app)
-        spec: dict[str, Any]
-        try:
-            if ORIGINAL_SOURCES_ANNOTATION in original:
-                spec = {"sources": json.loads(original[ORIGINAL_SOURCES_ANNOTATION])}
-            elif ORIGINAL_SOURCE_ANNOTATION in original:
-                spec = {"source": json.loads(original[ORIGINAL_SOURCE_ANNOTATION])}
-            else:
-                raise HTTPException(
-                    status.HTTP_409_CONFLICT,
-                    "override cannot be cleared because original source metadata is missing",
-                )
-        except json.JSONDecodeError as exc:
+        spec = self._original_source_spec(app)
+        if spec is None:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
-                "override cannot be cleared because original source metadata is malformed",
-            ) from exc
+                "override cannot be cleared because original source metadata is missing",
+            )
         return {
             "apiVersion": "argoproj.io/v1alpha1",
             "kind": "Application",
@@ -336,18 +325,48 @@ class SourceOverrideService:
         }
 
     def _base_source_spec_for_apply(self, app: dict[str, Any]) -> dict[str, Any]:
+        original_spec = self._original_source_spec(app)
+        if original_spec is not None:
+            current_spec = self._current_source_spec(app)
+            if self._source_shape_without_revisions(current_spec) != self._source_shape_without_revisions(
+                original_spec
+            ):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "override cannot be replaced because live source shape differs from the original snapshot; clear and set again",
+                )
+            return original_spec
+        return app.get("spec") or {}
+
+    def _original_source_spec(self, app: dict[str, Any]) -> dict[str, Any] | None:
         annotations = self._override_annotations(app)
+        if ORIGINAL_SOURCES_ANNOTATION in annotations:
+            parsed = self._parse_original_source_json(annotations[ORIGINAL_SOURCES_ANNOTATION])
+            if not isinstance(parsed, list):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "original sources metadata is malformed",
+                )
+            return {"sources": parsed}
+        if ORIGINAL_SOURCE_ANNOTATION in annotations:
+            parsed = self._parse_original_source_json(annotations[ORIGINAL_SOURCE_ANNOTATION])
+            if not isinstance(parsed, dict):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "original source metadata is malformed",
+                )
+            return {"source": parsed}
+        return None
+
+    @staticmethod
+    def _parse_original_source_json(raw: str) -> Any:
         try:
-            if ORIGINAL_SOURCES_ANNOTATION in annotations:
-                return {"sources": json.loads(annotations[ORIGINAL_SOURCES_ANNOTATION])}
-            if ORIGINAL_SOURCE_ANNOTATION in annotations:
-                return {"source": json.loads(annotations[ORIGINAL_SOURCE_ANNOTATION])}
+            return json.loads(raw)
         except json.JSONDecodeError as exc:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
-                "override cannot be replaced because original source metadata is malformed",
+                "original source metadata is malformed",
             ) from exc
-        return app.get("spec") or {}
 
     @staticmethod
     def _current_source_spec(app: dict[str, Any]) -> dict[str, Any]:
@@ -356,6 +375,19 @@ class SourceOverrideService:
             return {"sources": spec.get("sources") or []}
         if "source" in spec:
             return {"source": spec.get("source") or {}}
+        return {}
+
+    @staticmethod
+    def _source_shape_without_revisions(spec: dict[str, Any]) -> dict[str, Any]:
+        def strip_revision(source: Any) -> Any:
+            if not isinstance(source, dict):
+                return source
+            return {key: value for key, value in source.items() if key != "targetRevision"}
+
+        if "sources" in spec:
+            return {"sources": [strip_revision(source) for source in spec.get("sources") or []]}
+        if "source" in spec:
+            return {"source": strip_revision(spec.get("source") or {})}
         return {}
 
     @staticmethod
