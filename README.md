@@ -57,6 +57,9 @@ The TTL is enforced by a small expiry reaper in the backend sidecar. The reaper
 periodically lists Applications, re-reads each expired candidate, verifies the
 same revision and expiry are still present, then runs the same safe clear path as
 the UI. This prevents an old reaper pass from clearing a replacement override.
+Application listing follows Kubernetes pagination and uses separate
+`KUBERNETES_LIST_TIMEOUT_SECONDS` / `KUBERNETES_LIST_LIMIT` settings so large
+clusters do not have to share the shorter interactive request timeout.
 
 Clearing an override is more than restoring the original `targetRevision`: the
 `argocd-source-override` field manager must also release ownership of `spec.sources`, or

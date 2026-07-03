@@ -52,12 +52,24 @@ class KubernetesClient:
         return resp.json()
 
     async def list_applications(self) -> list[dict[str, Any]]:
-        resp = await self._http().get(
-            "/apis/argoproj.io/v1alpha1/applications",
-            headers=self._headers(),
-        )
-        resp.raise_for_status()
-        return resp.json().get("items") or []
+        items: list[dict[str, Any]] = []
+        continue_token: str | None = None
+        while True:
+            params: dict[str, str | int] = {"limit": self.settings.kubernetes_list_limit}
+            if continue_token:
+                params["continue"] = continue_token
+            resp = await self._http().get(
+                "/apis/argoproj.io/v1alpha1/applications",
+                params=params,
+                headers=self._headers(),
+                timeout=self.settings.kubernetes_list_timeout_seconds,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            items.extend(body.get("items") or [])
+            continue_token = (body.get("metadata") or {}).get("continue")
+            if not continue_token:
+                return items
 
     async def apply_application(
         self,

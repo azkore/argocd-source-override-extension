@@ -36,6 +36,18 @@ class Settings(BaseSettings):
     port: int = Field(default=8089, alias="PORT")
     log_level: str = Field(default="info", alias="LOG_LEVEL")
     api_timeout_seconds: float = Field(default=10, alias="API_TIMEOUT_SECONDS")
+    kubernetes_list_timeout_seconds: float = Field(
+        default=30,
+        gt=0,
+        alias="KUBERNETES_LIST_TIMEOUT_SECONDS",
+        description="Timeout for background Kubernetes Application list calls.",
+    )
+    kubernetes_list_limit: int = Field(
+        default=500,
+        ge=1,
+        alias="KUBERNETES_LIST_LIMIT",
+        description="Page size for background Kubernetes Application list calls.",
+    )
     expiry_reaper_enabled: bool = Field(default=True, alias="EXPIRY_REAPER_ENABLED")
     expiry_reaper_interval_seconds: int = Field(
         default=60,
