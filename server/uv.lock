@@ -36,7 +36,7 @@ wheels = [
 [[package]]
 name = "argocd-source-override-extension"
 version = "0.0.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "click" },
     { name = "fastapi" },
