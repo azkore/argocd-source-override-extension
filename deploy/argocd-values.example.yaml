@@ -40,6 +40,8 @@ server:
       # Built from this repo; the image bundles the UI extension and its
       # entrypoint copies it into /tmp/extensions/source-override before start.
       image: ghcr.io/example-org/argocd-source-override:<tag>
+      # The backend intentionally binds only to 127.0.0.1. Do not expose it with
+      # a Service; route browser/CLI traffic through Argo CD's extension proxy.
       securityContext:
         runAsNonRoot: true
         runAsUser: 999
@@ -72,3 +74,9 @@ server:
         # /tmp/extensions/source-override for argocd-server to load.
         - name: tmp
           mountPath: /tmp
+      readinessProbe:
+        exec:
+          command: ["curl", "-fsS", "http://127.0.0.1:8089/healthz"]
+      livenessProbe:
+        exec:
+          command: ["curl", "-fsS", "http://127.0.0.1:8089/healthz"]

@@ -24,8 +24,8 @@ chart sources use a chart version.
    the backend sidecar.
 3. The backend validates the proxy headers against the live Application, then
    **server-side-applies `spec.sources[].targetRevision`** (plus
-    `argocd-source-override/*` annotations: revision, requestedBy, requestedAt,
-    expiresAt, reason, and original source snapshot) using the SSA field manager
+    `argocd-source-override/*` annotations: `revision`, `requested-by`,
+    `requested-at`, `expires-at`, `reason`, and original source snapshot) using the SSA field manager
     **`argocd-source-override`**.
 4. A cluster-wide `ignoreDifferences` rule keyed on
    `managedFieldsManagers: [argocd-source-override]` makes Argo ignore exactly the field
