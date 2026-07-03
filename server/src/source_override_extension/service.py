@@ -132,6 +132,8 @@ class SourceOverrideService:
             if exc.status_code != status.HTTP_409_CONFLICT:
                 raise
             return await self._salvage_unclearable_override(app)
+        if not self._restore_snapshot_matches_live_source_shape(app, restore_manifest["spec"]):
+            return await self._salvage_unclearable_override(app)
         await self.kubernetes.apply_application(
             restore_manifest,
             field_manager=RESTORE_FIELD_MANAGER,
@@ -378,17 +380,33 @@ class SourceOverrideService:
             annotations = self._override_annotations(app)
             compare_index = self._revision_compare_index(original_spec, annotations)
             current_spec = self._current_source_spec(app)
-            if self._source_shape_for_replacement_compare(
-                current_spec, compare_index
-            ) != self._source_shape_for_replacement_compare(
-                original_spec, compare_index
-            ):
+            if not self._source_shapes_match_for_compare(current_spec, original_spec, compare_index):
                 raise HTTPException(
                     status.HTTP_409_CONFLICT,
                     "override cannot be replaced because live source shape differs from the original snapshot; clear and set again",
                 )
             return original_spec
         return app.get("spec") or {}
+
+    def _restore_snapshot_matches_live_source_shape(
+        self, app: dict[str, Any], original_spec: dict[str, Any]
+    ) -> bool:
+        try:
+            compare_index = self._revision_compare_index(original_spec, self._override_annotations(app))
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_409_CONFLICT:
+                return False
+            raise
+        return self._source_shapes_match_for_compare(
+            self._current_source_spec(app), original_spec, compare_index
+        )
+
+    def _source_shapes_match_for_compare(
+        self, current_spec: dict[str, Any], original_spec: dict[str, Any], compare_index: int
+    ) -> bool:
+        return self._source_shape_for_replacement_compare(
+            current_spec, compare_index
+        ) == self._source_shape_for_replacement_compare(original_spec, compare_index)
 
     def _original_source_spec(self, app: dict[str, Any]) -> dict[str, Any] | None:
         annotations = self._override_annotations(app)

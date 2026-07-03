@@ -70,6 +70,9 @@ before deleting annotations, so a concurrent replacement is not silently removed
 between restore and annotation cleanup. A narrower race remains if a replacement
 lands after annotation cleanup but before the final ownership-release apply; that
 would require a larger operation-record design to close completely.
+If a reaper restore races with a replacement before annotation cleanup, the new
+override metadata survives and status reports not-in-effect until the override is
+re-applied.
 
 ## UI extension
 

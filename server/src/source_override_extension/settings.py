@@ -1,4 +1,5 @@
 from pathlib import Path
+from ssl import SSLContext, create_default_context
 
 from pydantic import Field
 from pydantic import model_validator
@@ -50,9 +51,9 @@ class Settings(BaseSettings):
         return "https://kubernetes.default.svc"
 
     @property
-    def k8s_verify(self) -> str | bool:
+    def k8s_verify(self) -> SSLContext | bool:
         ca = Path(self.kubernetes_ca_path)
-        return str(ca) if ca.exists() else True
+        return create_default_context(cafile=str(ca)) if ca.exists() else True
 
     @property
     def ttl_options(self) -> list[int]:

@@ -413,6 +413,41 @@ async def test_clear_override_restores_original_sources_and_releases_manager(cli
     assert "argocd-source-override/revision" not in fake.app["metadata"]["annotations"]
 
 
+async def test_clear_override_salvages_when_live_source_shape_changed(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["spec"]["sources"] = [
+        {"repoURL": "https://example.com/app.git", "targetRevision": "main", "path": "old"},
+    ]
+    first = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/source-override"},
+    )
+    assert first.status_code == 200
+    fake.app["spec"]["sources"] = [
+        {
+            "repoURL": "https://example.com/app.git",
+            "targetRevision": "main",
+            "path": "new",
+        },
+    ]
+    fake.applied.clear()
+
+    resp = await client.delete(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 200
+    salvage_manifest, salvage_manager, _ = fake.applied[0]
+    assert salvage_manager == "argocd-source-override-restore"
+    assert salvage_manifest["spec"]["sources"][0]["path"] == "new"
+    assert salvage_manifest["spec"]["sources"][0]["targetRevision"] == "main"
+    assert fake.applied[1][1] == "argocd-source-override"
+
+
 async def test_clear_override_restores_single_source_applications(client, proxy_headers):
     fake = client.fake_kubernetes
     fake.app["spec"].pop("sources")
@@ -602,14 +637,14 @@ async def test_reaper_skips_replaced_override(client, proxy_headers):
         annotations={
             "argocd-source-override/revision": "old-branch",
             "argocd-source-override/expires-at": expired_expires_at,
-            "argocd-source-override/original-sources": '[{"repoURL":"https://example.com/app.git","targetRevision":"main"}]',
+            "argocd-source-override/original-sources": '[{"path":"apps/demo-app/env","repoURL":"https://github.com/example-org/demo-app.git","targetRevision":"main"}]',
         }
     )
     current_app = make_application(
         annotations={
             "argocd-source-override/revision": "new-branch",
             "argocd-source-override/expires-at": (utc_now() + timedelta(hours=1)).isoformat(),
-            "argocd-source-override/original-sources": '[{"repoURL":"https://example.com/app.git","targetRevision":"main"}]',
+            "argocd-source-override/original-sources": '[{"path":"apps/demo-app/env","repoURL":"https://github.com/example-org/demo-app.git","targetRevision":"main"}]',
         }
     )
     client.fake_kubernetes.apps = [app_from_list]
@@ -632,7 +667,8 @@ async def test_reaper_continues_after_candidate_error(client, proxy_headers):
         annotations={
             "argocd-source-override/revision": "old-branch",
             "argocd-source-override/expires-at": expired_expires_at,
-            "argocd-source-override/original-sources": '[{"repoURL":"https://example.com/app.git","targetRevision":"main"}]',
+            "argocd-source-override/source-index": "0",
+            "argocd-source-override/original-sources": '[{"path":"apps/demo-app/env","repoURL":"https://github.com/example-org/demo-app.git","targetRevision":"main"}]',
         },
     )
     expired_app = make_application(
@@ -640,7 +676,8 @@ async def test_reaper_continues_after_candidate_error(client, proxy_headers):
         annotations={
             "argocd-source-override/revision": "old-branch",
             "argocd-source-override/expires-at": expired_expires_at,
-            "argocd-source-override/original-sources": '[{"repoURL":"https://example.com/app.git","targetRevision":"main"}]',
+            "argocd-source-override/source-index": "0",
+            "argocd-source-override/original-sources": '[{"path":"apps/demo-app/env","repoURL":"https://github.com/example-org/demo-app.git","targetRevision":"main"}]',
         },
     )
     expired_app["spec"]["sources"][0]["targetRevision"] = "old-branch"
@@ -767,6 +804,19 @@ async def test_rejects_application_context_without_namespace(client, proxy_heade
     )
 
     assert resp.status_code == 403
+
+
+async def test_rejects_non_resource_application_names(client, proxy_headers):
+    headers = dict(proxy_headers)
+    headers["Argocd-Application-Name"] = "demo:bad/name"
+
+    resp = await client.get(
+        "/api/v1/overrides",
+        params={"appNamespace": "demo", "app": "bad/name"},
+        headers=headers,
+    )
+
+    assert resp.status_code == 400
 
 
 async def test_rejects_spoofed_project_context(client, proxy_headers):

@@ -33,6 +33,13 @@ def parse_proxy_context(
     a different app.
     """
 
+    for value in (requested_namespace, requested_name):
+        if not value or "/" in value or ":" in value:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="application namespace and name must be simple resource names",
+            )
+
     if not application_header:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
