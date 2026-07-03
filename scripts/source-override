@@ -175,7 +175,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-set -- "${args[@]}"
+set -- ${args[@]+"${args[@]}"}
 [ "$#" -ge 2 ] || { usage >&2; exit 2; }
 
 command_name="$1"
