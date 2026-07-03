@@ -120,7 +120,7 @@ class SourceOverrideService:
             field_manager=RESTORE_FIELD_MANAGER,
             force=True,
         )
-        await self._remove_override_annotations(namespace, name)
+        await self._remove_override_annotations(namespace, name, annotations)
         updated = await self._release_override_manager(namespace, name)
         return self._status_from_app(updated)
 
@@ -178,24 +178,44 @@ class SourceOverrideService:
             force=True,
         )
 
-    async def _remove_override_annotations(self, namespace: str, name: str) -> None:
-        await self.kubernetes.merge_patch_application(
+    async def _remove_override_annotations(
+        self, namespace: str, name: str, annotations: dict[str, str]
+    ) -> None:
+        patch: list[dict[str, Any]] = []
+        for key in (REVISION_ANNOTATION, EXPIRES_AT_ANNOTATION):
+            if key in annotations:
+                patch.append(
+                    {
+                        "op": "test",
+                        "path": self._annotation_json_path(key),
+                        "value": annotations[key],
+                    }
+                )
+        for key in (
+            REVISION_ANNOTATION,
+            REQUESTED_BY_ANNOTATION,
+            REQUESTED_AT_ANNOTATION,
+            EXPIRES_AT_ANNOTATION,
+            REASON_ANNOTATION,
+            ORIGINAL_SOURCE_ANNOTATION,
+            ORIGINAL_SOURCES_ANNOTATION,
+        ):
+            if key in annotations:
+                patch.append({"op": "remove", "path": self._annotation_json_path(key)})
+        if not patch:
+            return
+        await self.kubernetes.json_patch_application(
             namespace,
             name,
-            {
-                "metadata": {
-                    "annotations": {
-                        self._annotation(REVISION_ANNOTATION): None,
-                        self._annotation(REQUESTED_BY_ANNOTATION): None,
-                        self._annotation(REQUESTED_AT_ANNOTATION): None,
-                        self._annotation(EXPIRES_AT_ANNOTATION): None,
-                        self._annotation(REASON_ANNOTATION): None,
-                        self._annotation(ORIGINAL_SOURCE_ANNOTATION): None,
-                        self._annotation(ORIGINAL_SOURCES_ANNOTATION): None,
-                    }
-                }
-            },
+            patch,
         )
+
+    def _annotation_json_path(self, name: str) -> str:
+        return "/metadata/annotations/" + self._json_pointer_escape(self._annotation(name))
+
+    @staticmethod
+    def _json_pointer_escape(value: str) -> str:
+        return value.replace("~", "~0").replace("/", "~1")
 
     async def _salvage_unclearable_override(self, app: dict[str, Any]) -> OverrideStatus:
         metadata = app.get("metadata") or {}
@@ -218,7 +238,7 @@ class SourceOverrideService:
                 field_manager=RESTORE_FIELD_MANAGER,
                 force=True,
             )
-        await self._remove_override_annotations(namespace, name)
+        await self._remove_override_annotations(namespace, name, self._override_annotations(app))
         updated = await self._release_override_manager(namespace, name)
         return self._status_from_app(updated)
 

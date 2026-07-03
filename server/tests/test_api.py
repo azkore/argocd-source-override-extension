@@ -286,6 +286,39 @@ async def test_clear_override_restores_original_sources_and_releases_manager(cli
     assert "argocd-source-override/revision" not in fake.app["metadata"]["annotations"]
 
 
+async def test_clear_override_detects_concurrent_replacement_before_annotation_removal(
+    client, proxy_headers
+):
+    await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/old"},
+    )
+    fake = client.fake_kubernetes
+    original_apply = fake.apply_application
+
+    async def apply_and_replace_after_restore(manifest, *, field_manager, force=True):
+        result = await original_apply(manifest, field_manager=field_manager, force=force)
+        if field_manager == "argocd-source-override-restore":
+            fake.app["metadata"]["annotations"]["argocd-source-override/revision"] = "feat/new"
+            fake.app["metadata"]["annotations"]["argocd-source-override/expires-at"] = (
+                utc_now() + timedelta(hours=1)
+            ).isoformat()
+        return result
+
+    fake.apply_application = apply_and_replace_after_restore
+
+    resp = await client.delete(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 409
+    assert fake.app["metadata"]["annotations"]["argocd-source-override/revision"] == "feat/new"
+
+
 async def test_clear_override_salvages_missing_original_source_metadata(client, proxy_headers):
     fake = client.fake_kubernetes
     fake.app["metadata"]["annotations"] = {

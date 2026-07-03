@@ -1,4 +1,5 @@
 import pytest
+import httpx
 from httpx import ASGITransport, AsyncClient
 
 from source_override_extension.server import create_app
@@ -41,6 +42,7 @@ class FakeKubernetesClient:
         self.apps = [app]
         self.applied: list[tuple[dict, str, bool]] = []
         self.merge_patches: list[dict] = []
+        self.json_patches: list[list[dict]] = []
 
     async def aclose(self) -> None:
         pass
@@ -75,6 +77,24 @@ class FakeKubernetesClient:
                 current.pop(key, None)
             else:
                 current[key] = value
+        return self.app
+
+    async def json_patch_application(self, namespace: str, name: str, patch: list[dict]) -> dict:
+        self.json_patches.append(patch)
+        current = self.app.setdefault("metadata", {}).setdefault("annotations", {})
+        for op in patch:
+            key = op["path"].removeprefix("/metadata/annotations/").replace("~1", "/").replace("~0", "~")
+            if op["op"] == "test":
+                if current.get(key) != op.get("value"):
+                    request = httpx.Request("PATCH", "https://kubernetes.example/apis/applications")
+                    response = httpx.Response(
+                        409,
+                        json={"kind": "Status", "message": "json patch test failed"},
+                        request=request,
+                    )
+                    raise httpx.HTTPStatusError("conflict", request=request, response=response)
+            elif op["op"] == "remove":
+                current.pop(key, None)
         return self.app
 
 

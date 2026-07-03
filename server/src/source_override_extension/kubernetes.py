@@ -88,3 +88,14 @@ class KubernetesClient:
         )
         resp.raise_for_status()
         return resp.json()
+
+    async def json_patch_application(
+        self, namespace: str, name: str, patch: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        resp = await self._http().patch(
+            self._app_path(namespace, name),
+            json=patch,
+            headers=self._headers("application/json-patch+json"),
+        )
+        resp.raise_for_status()
+        return resp.json()
