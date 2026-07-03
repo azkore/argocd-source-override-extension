@@ -1,5 +1,7 @@
 from datetime import timedelta
 
+import httpx
+
 from conftest import make_application
 
 from source_override_extension.models import utc_now
@@ -360,9 +362,66 @@ async def test_naive_expires_at_does_not_break_status(client, proxy_headers):
     assert resp.json()["warning"] == "override has expired and is waiting to be cleared"
 
 
+async def test_malformed_timestamp_annotation_does_not_break_status(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["metadata"]["annotations"] = {
+        "argocd-source-override/revision": "feat/test-source-override",
+        "argocd-source-override/requested-at": "banana",
+        "argocd-source-override/expires-at": "banana",
+    }
+    fake.app["spec"]["sources"][0]["targetRevision"] = "feat/test-source-override"
+
+    resp = await client.get(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["requested_at"] == "banana"
+    assert body["expires_at"] == "banana"
+
+
+async def test_kubernetes_status_errors_are_returned_to_client(client, proxy_headers):
+    async def get_forbidden(namespace, name):
+        request = httpx.Request("GET", f"https://kubernetes.example/apis/{namespace}/{name}")
+        response = httpx.Response(
+            403,
+            json={"kind": "Status", "message": "applications.argoproj.io is forbidden"},
+            request=request,
+        )
+        raise httpx.HTTPStatusError("forbidden", request=request, response=response)
+
+    client.fake_kubernetes.get_application = get_forbidden
+
+    resp = await client.get(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 403
+    assert resp.json() == {"detail": "applications.argoproj.io is forbidden"}
+
+
 async def test_rejects_spoofed_application_context(client, proxy_headers):
     headers = dict(proxy_headers)
     headers["Argocd-Application-Name"] = "demo:other"
+
+    resp = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=headers,
+        json={"revision": "feat/test-source-override"},
+    )
+
+    assert resp.status_code == 403
+
+
+async def test_rejects_application_context_without_namespace(client, proxy_headers):
+    headers = dict(proxy_headers)
+    headers["Argocd-Application-Name"] = "demo-app"
 
     resp = await client.post(
         "/api/v1/overrides/demo-app",
@@ -386,3 +445,14 @@ async def test_rejects_spoofed_project_context(client, proxy_headers):
     )
 
     assert resp.status_code == 403
+
+
+async def test_rejects_revision_with_control_characters(client, proxy_headers):
+    resp = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/test\nsource-override"},
+    )
+
+    assert resp.status_code == 422

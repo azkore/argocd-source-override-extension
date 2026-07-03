@@ -57,11 +57,7 @@ class Settings(BaseSettings):
     @property
     def ttl_options(self) -> list[int]:
         values: list[int] = []
-        for raw in self.ttl_options_seconds.split(","):
-            raw = raw.strip()
-            if not raw:
-                continue
-            value = int(raw)
+        for value in self._parse_ttl_options_seconds():
             if 60 <= value <= self.max_ttl_seconds:
                 values.append(value)
         if self.default_ttl_seconds not in values and self.default_ttl_seconds <= self.max_ttl_seconds:
@@ -84,6 +80,22 @@ class Settings(BaseSettings):
     def validate_ttl_bounds(self) -> "Settings":
         if self.max_ttl_seconds < self.default_ttl_seconds:
             raise ValueError("MAX_TTL_SECONDS must be greater than or equal to DEFAULT_TTL_SECONDS")
+        self._parse_ttl_options_seconds()
         return self
+
+    def _parse_ttl_options_seconds(self) -> list[int]:
+        values: list[int] = []
+        for raw in self.ttl_options_seconds.split(","):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                value = int(raw)
+            except ValueError as exc:
+                raise ValueError("TTL_OPTIONS_SECONDS must be a comma-separated list of integers") from exc
+            if value < 60:
+                raise ValueError("TTL_OPTIONS_SECONDS entries must be at least 60 seconds")
+            values.append(value)
+        return values
 
     model_config = {"populate_by_name": True}

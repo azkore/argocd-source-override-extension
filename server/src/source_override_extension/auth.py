@@ -39,12 +39,15 @@ def parse_proxy_context(
             detail="missing Argo CD application context header",
         )
 
-    header_namespace = requested_namespace
-    header_name = application_header
     if ":" in application_header:
         header_namespace, header_name = application_header.split(":", 1)
     elif "/" in application_header:
         header_namespace, header_name = application_header.split("/", 1)
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Argo CD application context header must include namespace",
+        )
 
     if header_namespace != requested_namespace or header_name != requested_name:
         raise HTTPException(

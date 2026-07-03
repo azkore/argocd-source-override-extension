@@ -3,7 +3,9 @@ import logging
 from contextlib import asynccontextmanager, suppress
 from typing import Annotated
 
+import httpx
 from fastapi import Depends, FastAPI, Header, Query, Request, status
+from fastapi.responses import JSONResponse
 
 from .auth import ProxyContext, parse_proxy_context
 from .kubernetes import KubernetesClient
@@ -40,6 +42,18 @@ def create_app(settings: Settings | None = None, kubernetes: KubernetesClient | 
     )
     app.state.settings = settings
     app.state.kubernetes = kubernetes
+
+    @app.exception_handler(httpx.HTTPStatusError)
+    async def kubernetes_http_error_handler(request: Request, exc: httpx.HTTPStatusError):
+        del request
+        message = exc.response.text or exc.response.reason_phrase
+        try:
+            body = exc.response.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            message = body.get("message") or body.get("reason") or message
+        return JSONResponse(status_code=exc.response.status_code, content={"detail": message})
 
     def get_settings(request: Request) -> Settings:
         return request.app.state.settings
