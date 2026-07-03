@@ -241,11 +241,12 @@ async def test_clear_override_restores_original_sources_and_releases_manager(cli
     assert "argocd-source-override/revision" not in fake.app["metadata"]["annotations"]
 
 
-async def test_clear_override_requires_original_source_metadata(client, proxy_headers):
+async def test_clear_override_salvages_missing_original_source_metadata(client, proxy_headers):
     fake = client.fake_kubernetes
     fake.app["metadata"]["annotations"] = {
         "argocd-source-override/revision": "feat/test-source-override"
     }
+    fake.app["spec"]["sources"][0]["targetRevision"] = "feat/test-source-override"
 
     resp = await client.delete(
         "/api/v1/overrides/demo-app",
@@ -253,16 +254,28 @@ async def test_clear_override_requires_original_source_metadata(client, proxy_he
         headers=proxy_headers,
     )
 
-    assert resp.status_code == 409
-    assert "original source metadata is missing" in resp.text
+    assert resp.status_code == 200
+    assert resp.json()["active"] is False
+    salvage_manifest, salvage_manager, _ = fake.applied[0]
+    release_manifest, release_manager, _ = fake.applied[1]
+    assert salvage_manager == "argocd-source-override-restore"
+    assert salvage_manifest["spec"]["sources"][0]["targetRevision"] == "feat/test-source-override"
+    assert release_manager == "argocd-source-override"
+    assert release_manifest == {
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": {"namespace": "demo", "name": "demo-app"},
+    }
+    assert "argocd-source-override/revision" not in fake.app["metadata"]["annotations"]
 
 
-async def test_clear_override_rejects_malformed_original_source_metadata(client, proxy_headers):
+async def test_clear_override_salvages_malformed_original_source_metadata(client, proxy_headers):
     fake = client.fake_kubernetes
     fake.app["metadata"]["annotations"] = {
         "argocd-source-override/revision": "feat/test-source-override",
         "argocd-source-override/original-sources": "not-json",
     }
+    fake.app["spec"]["sources"][0]["targetRevision"] = "feat/test-source-override"
 
     resp = await client.delete(
         "/api/v1/overrides/demo-app",
@@ -270,8 +283,11 @@ async def test_clear_override_rejects_malformed_original_source_metadata(client,
         headers=proxy_headers,
     )
 
-    assert resp.status_code == 409
-    assert "original source metadata is malformed" in resp.text
+    assert resp.status_code == 200
+    assert resp.json()["active"] is False
+    assert fake.applied[0][1] == "argocd-source-override-restore"
+    assert fake.applied[1][1] == "argocd-source-override"
+    assert "argocd-source-override/revision" not in fake.app["metadata"]["annotations"]
 
 
 async def test_clear_override_is_idempotent_when_no_override_is_present(client, proxy_headers):
@@ -389,6 +405,26 @@ async def test_reaper_continues_after_candidate_error(client, proxy_headers):
 
     assert cleared == 1
     assert expired_app["spec"]["sources"][0]["targetRevision"] == "main"
+
+
+async def test_reaper_salvages_expired_override_without_restore_metadata(client, proxy_headers):
+    expired_expires_at = (utc_now() - timedelta(minutes=1)).isoformat()
+    expired_app = make_application(
+        annotations={
+            "argocd-source-override/revision": "old-branch",
+            "argocd-source-override/expires-at": expired_expires_at,
+        },
+    )
+    expired_app["spec"]["sources"][0]["targetRevision"] = "old-branch"
+    client.fake_kubernetes.app = expired_app
+    client.fake_kubernetes.apps = [expired_app]
+
+    cleared = await SourceOverrideService(client.settings, client.fake_kubernetes).clear_expired_overrides()
+
+    assert cleared == 1
+    assert client.fake_kubernetes.applied[0][1] == "argocd-source-override-restore"
+    assert client.fake_kubernetes.applied[1][1] == "argocd-source-override"
+    assert "argocd-source-override/revision" not in expired_app["metadata"]["annotations"]
 
 
 async def test_naive_expires_at_does_not_break_status(client, proxy_headers):

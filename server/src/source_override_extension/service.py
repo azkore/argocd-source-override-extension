@@ -109,29 +109,18 @@ class SourceOverrideService:
         # FIELD_MANAGER so it owns nothing. Releasing before the restore handoff
         # can make SSA delete spec.source(s), because FIELD_MANAGER may be the
         # only manager still applying that field.
-        restore_manifest = self._build_restore_manifest(app)
+        try:
+            restore_manifest = self._build_restore_manifest(app)
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_409_CONFLICT:
+                raise
+            return await self._salvage_unclearable_override(app)
         await self.kubernetes.apply_application(
             restore_manifest,
             field_manager=RESTORE_FIELD_MANAGER,
             force=True,
         )
-        await self.kubernetes.merge_patch_application(
-            namespace,
-            name,
-            {
-                "metadata": {
-                    "annotations": {
-                        self._annotation(REVISION_ANNOTATION): None,
-                        self._annotation(REQUESTED_BY_ANNOTATION): None,
-                        self._annotation(REQUESTED_AT_ANNOTATION): None,
-                        self._annotation(EXPIRES_AT_ANNOTATION): None,
-                        self._annotation(REASON_ANNOTATION): None,
-                        self._annotation(ORIGINAL_SOURCE_ANNOTATION): None,
-                        self._annotation(ORIGINAL_SOURCES_ANNOTATION): None,
-                    }
-                }
-            },
-        )
+        await self._remove_override_annotations(namespace, name)
         updated = await self._release_override_manager(namespace, name)
         return self._status_from_app(updated)
 
@@ -188,6 +177,50 @@ class SourceOverrideService:
             field_manager=FIELD_MANAGER,
             force=True,
         )
+
+    async def _remove_override_annotations(self, namespace: str, name: str) -> None:
+        await self.kubernetes.merge_patch_application(
+            namespace,
+            name,
+            {
+                "metadata": {
+                    "annotations": {
+                        self._annotation(REVISION_ANNOTATION): None,
+                        self._annotation(REQUESTED_BY_ANNOTATION): None,
+                        self._annotation(REQUESTED_AT_ANNOTATION): None,
+                        self._annotation(EXPIRES_AT_ANNOTATION): None,
+                        self._annotation(REASON_ANNOTATION): None,
+                        self._annotation(ORIGINAL_SOURCE_ANNOTATION): None,
+                        self._annotation(ORIGINAL_SOURCES_ANNOTATION): None,
+                    }
+                }
+            },
+        )
+
+    async def _salvage_unclearable_override(self, app: dict[str, Any]) -> OverrideStatus:
+        metadata = app.get("metadata") or {}
+        namespace = metadata["namespace"]
+        name = metadata["name"]
+        spec = self._current_source_spec(app)
+        log.warning(
+            "clearing source override for %s/%s without restoring original source",
+            namespace,
+            name,
+        )
+        if spec:
+            await self.kubernetes.apply_application(
+                {
+                    "apiVersion": "argoproj.io/v1alpha1",
+                    "kind": "Application",
+                    "metadata": {"namespace": namespace, "name": name},
+                    "spec": spec,
+                },
+                field_manager=RESTORE_FIELD_MANAGER,
+                force=True,
+            )
+        await self._remove_override_annotations(namespace, name)
+        updated = await self._release_override_manager(namespace, name)
+        return self._status_from_app(updated)
 
     def _original_source_annotations(self, app: dict[str, Any]) -> dict[str, str]:
         existing = self._override_annotations(app)
@@ -315,6 +348,15 @@ class SourceOverrideService:
                 "override cannot be replaced because original source metadata is malformed",
             ) from exc
         return app.get("spec") or {}
+
+    @staticmethod
+    def _current_source_spec(app: dict[str, Any]) -> dict[str, Any]:
+        spec = app.get("spec") or {}
+        if "sources" in spec:
+            return {"sources": spec.get("sources") or []}
+        if "source" in spec:
+            return {"source": spec.get("source") or {}}
+        return {}
 
     @staticmethod
     def _select_source(
