@@ -221,15 +221,21 @@ class SourceOverrideService:
         metadata = app.get("metadata") or {}
         original = self._override_annotations(app)
         spec: dict[str, Any]
-        if ORIGINAL_SOURCES_ANNOTATION in original:
-            spec = {"sources": json.loads(original[ORIGINAL_SOURCES_ANNOTATION])}
-        elif ORIGINAL_SOURCE_ANNOTATION in original:
-            spec = {"source": json.loads(original[ORIGINAL_SOURCE_ANNOTATION])}
-        else:
+        try:
+            if ORIGINAL_SOURCES_ANNOTATION in original:
+                spec = {"sources": json.loads(original[ORIGINAL_SOURCES_ANNOTATION])}
+            elif ORIGINAL_SOURCE_ANNOTATION in original:
+                spec = {"source": json.loads(original[ORIGINAL_SOURCE_ANNOTATION])}
+            else:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "override cannot be cleared because original source metadata is missing",
+                )
+        except json.JSONDecodeError as exc:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
-                "override cannot be cleared because original source metadata is missing",
-            )
+                "override cannot be cleared because original source metadata is malformed",
+            ) from exc
         return {
             "apiVersion": "argoproj.io/v1alpha1",
             "kind": "Application",
@@ -261,7 +267,7 @@ class SourceOverrideService:
         annotations: dict[str, str],
     ) -> dict[str, Any]:
         metadata = app.get("metadata") or {}
-        spec = app.get("spec") or {}
+        spec = self._base_source_spec_for_apply(app)
         app_name = metadata["name"]
         namespace = metadata["namespace"]
         new_spec: dict[str, Any]
@@ -295,6 +301,20 @@ class SourceOverrideService:
             "metadata": {"namespace": namespace, "name": app_name, "annotations": annotations},
             "spec": new_spec,
         }
+
+    def _base_source_spec_for_apply(self, app: dict[str, Any]) -> dict[str, Any]:
+        annotations = self._override_annotations(app)
+        try:
+            if ORIGINAL_SOURCES_ANNOTATION in annotations:
+                return {"sources": json.loads(annotations[ORIGINAL_SOURCES_ANNOTATION])}
+            if ORIGINAL_SOURCE_ANNOTATION in annotations:
+                return {"source": json.loads(annotations[ORIGINAL_SOURCE_ANNOTATION])}
+        except json.JSONDecodeError as exc:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "override cannot be replaced because original source metadata is malformed",
+            ) from exc
+        return app.get("spec") or {}
 
     @staticmethod
     def _select_source(

@@ -177,6 +177,36 @@ async def test_source_repo_selector_updates_matching_source(client, proxy_header
     ]
 
 
+async def test_replace_override_uses_original_sources_as_base(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["spec"]["sources"] = [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "main"},
+        {"repoURL": "https://example.com/two.git", "targetRevision": "main"},
+    ]
+
+    first = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/one", "sourceIndex": 0},
+    )
+    assert first.status_code == 200
+
+    second = await client.post(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+        json={"revision": "feat/two", "sourceIndex": 1},
+    )
+    assert second.status_code == 200
+
+    manifest = fake.applied[-1][0]
+    assert manifest["spec"]["sources"] == [
+        {"repoURL": "https://example.com/one.git", "targetRevision": "main"},
+        {"repoURL": "https://example.com/two.git", "targetRevision": "feat/two"},
+    ]
+
+
 async def test_clear_override_restores_original_sources_and_releases_manager(client, proxy_headers):
     await client.post(
         "/api/v1/overrides/demo-app",
@@ -225,6 +255,23 @@ async def test_clear_override_requires_original_source_metadata(client, proxy_he
 
     assert resp.status_code == 409
     assert "original source metadata is missing" in resp.text
+
+
+async def test_clear_override_rejects_malformed_original_source_metadata(client, proxy_headers):
+    fake = client.fake_kubernetes
+    fake.app["metadata"]["annotations"] = {
+        "argocd-source-override/revision": "feat/test-source-override",
+        "argocd-source-override/original-sources": "not-json",
+    }
+
+    resp = await client.delete(
+        "/api/v1/overrides/demo-app",
+        params={"appNamespace": "demo"},
+        headers=proxy_headers,
+    )
+
+    assert resp.status_code == 409
+    assert "original source metadata is malformed" in resp.text
 
 
 async def test_clear_override_is_idempotent_when_no_override_is_present(client, proxy_headers):
