@@ -40,8 +40,6 @@
   const { useState, useEffect, useCallback } = React;
 
   // ── Constants ───────────────────────────────────────────────────────────────
-  const ARGOCD_BASE_PATH = normalizeBasePath(window.SOURCE_OVERRIDE_ARGOCD_BASE_PATH || uiBasePath());
-  const PROXY_BASE = ARGOCD_BASE_PATH + '/extensions/source-override';
   const OVERRIDE_CACHE_TTL_MS = 30000;
   const FALLBACK_DEFAULT_TTL_SECONDS = 3600;
 
@@ -87,6 +85,25 @@
     const extensionIdx = path.indexOf('/extensions/');
     if (extensionIdx >= 0) return path.slice(0, extensionIdx) || '';
     return path.replace(/\/$/, '');
+  }
+
+  function argoCdBasePath() {
+    if (window.SOURCE_OVERRIDE_ARGOCD_BASE_PATH) {
+      return normalizeBasePath(window.SOURCE_OVERRIDE_ARGOCD_BASE_PATH);
+    }
+    const base = document.querySelector('base[href]');
+    if (base) {
+      try {
+        return normalizeBasePath(new URL(base.getAttribute('href'), window.location.origin).pathname);
+      } catch (err) {
+        // Fall through to route-derived best effort for unusual embedded pages.
+      }
+    }
+    return normalizeBasePath(uiBasePath());
+  }
+
+  function proxyBase() {
+    return argoCdBasePath() + '/extensions/source-override';
   }
 
   function errorDetail(resp, body) {
@@ -203,7 +220,7 @@
   }
 
   async function fetchOverride(appName, appNamespace, project) {
-    const url = PROXY_BASE + '/api/v1/overrides'
+    const url = proxyBase() + '/api/v1/overrides'
       + '?appNamespace=' + encodeURIComponent(appNamespace)
       + '&app=' + encodeURIComponent(appName);
     const resp = await fetch(url, {
@@ -214,7 +231,7 @@
   }
 
   async function setOverride(appName, appNamespace, project, body) {
-    const url = PROXY_BASE + '/api/v1/overrides/' + encodeURIComponent(appName)
+    const url = proxyBase() + '/api/v1/overrides/' + encodeURIComponent(appName)
       + '?appNamespace=' + encodeURIComponent(appNamespace);
     const resp = await fetch(url, {
       method: 'POST',
@@ -226,7 +243,7 @@
   }
 
   async function clearOverride(appName, appNamespace, project) {
-    const url = PROXY_BASE + '/api/v1/overrides/' + encodeURIComponent(appName)
+    const url = proxyBase() + '/api/v1/overrides/' + encodeURIComponent(appName)
       + '?appNamespace=' + encodeURIComponent(appNamespace);
     const resp = await fetch(url, {
       method: 'DELETE',
@@ -249,7 +266,7 @@
     if (appName && appNamespace && project) {
       opts.headers = proxyHeaders(appNamespace, appName, project);
     }
-    _configPromise = fetch(PROXY_BASE + '/api/v1/config', opts)
+    _configPromise = fetch(proxyBase() + '/api/v1/config', opts)
       .then(function(resp) {
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         return resp.json();
